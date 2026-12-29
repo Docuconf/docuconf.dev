@@ -21,6 +21,7 @@ export const NAV_GROUPS: { title: string; pages: NavPage[] }[] = [
 			{ href: '/languages/', label: 'Pick a language' },
 			{ href: '/examples/', label: 'Example apps' },
 			{ href: '/terraform/', label: 'Terraform and OpenTofu' },
+			{ href: '/varlock/', label: 'Varlock' },
 		],
 	},
 	{
