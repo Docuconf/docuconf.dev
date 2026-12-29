@@ -1,0 +1,121 @@
+import { JsonLd } from '@/components/spec-tables';
+import { pageGraph } from '@/lib/seo';
+
+export const metadata = {
+	title: 'Varlock',
+	description:
+		'Use docuconf with Varlock: turn a .env.schema into a contract, so the platform can check its values before deploy, or write a .env.schema from any docuconf contract for Varlock’s local tooling.',
+	alternates: { canonical: '/varlock/' },
+};
+
+<JsonLd data={pageGraph({ path: '/varlock/', title: metadata.title, description: metadata.description })} />
+
+# Varlock
+
+[Varlock](https://varlock.dev) reads an app's variables from a `.env.schema`, fetches its secrets, and checks everything when the app starts. docuconf checks the platform's values before the app is deployed. `docuconf varlock` converts between the two formats, so an app can use both and declare its variables once:
+
+- `docuconf varlock export` writes a contract from a `.env.schema`. **The app needs no docuconf SDK.**
+- `docuconf varlock schema` writes a `.env.schema` from any contract, for an app that uses an SDK.
+
+Both need version 0.3.0 or later of the `docuconf` CLI:
+
+```sh
+go install github.com/docuconf/docuconf-go/cmd/docuconf@latest
+```
+
+## If your app uses Varlock
+
+This service declares three of its variables like this:
+
+```sh
+# @currentEnv=$APP_ENV
+# @defaultSensitive=false @defaultRequired=infer
+# ---
+
+# HTTP listen port.
+# @type=port(min=1024)
+PORT=8080
+
+# Postgres connection string for the orders database.
+# @required @sensitive @type=url(allowedProtocols=[postgres, postgresql])
+DATABASE_URL=
+
+# Time limit for handling one request.
+# @type=duration(min=1s, max=5m)
+REQUEST_TIMEOUT=30s
+```
+
+### Export the contract
+
+```sh
+docuconf varlock export -name orders-api -o contract.cue
+```
+
+Commit `contract.cue`. In CI, use `-check contract.cue` instead of `-o`: it exits 1 with a diff when the schema has changed and the contract has not.
+
+The command runs the Varlock in the app's `node_modules`, or the one on `PATH`. It resolves no value and calls none of the schema's functions, so it needs no vault credentials, and it never prints a sensitive value.
+
+### Check the platform's values
+
+```sh
+docuconf vet -contract contract.cue -values deploy/values.yaml
+```
+
+For a password written as a literal, a port of 80 and a timeout given in seconds, it prints all three problems and exits 1:
+
+```
+DATABASE_URL: is secret, so it must come from a secretKeyRef, written {secretKeyRef: {name: <secret>, key: <key>}}, or an injector, never a literal or another reference
+PORT: 80 is below min 1024
+REQUEST_TIMEOUT: 30 is below min 1000
+```
+
+The contract works everywhere any other contract does, including the [Helm chart](https://github.com/Docuconf/docuconf-go/tree/main/helm) and the [Terraform module](/terraform/).
+
+### Start the app under Varlock
+
+```dockerfile
+ENTRYPOINT ["varlock", "run", "--", "node", "server.js"]
+```
+
+Put the `.env.schema` in the image too. A variable the pod sets wins over the schema's value, and Varlock checks it against the same rules.
+
+### Secrets Varlock fetches
+
+A variable whose value is a function, such as `op(...)` or `exec(...)`, is optional in the contract, because Varlock supplies it. To record that in the platform's values, name the injector. Nothing is rendered into the pod for it:
+
+```yaml
+DATABASE_URL:
+  injected: {provider: varlock}
+```
+
+### Before you export
+
+- **Set `@defaultSensitive=false`.** Varlock treats every variable as sensitive unless the schema says otherwise, and the platform can set a sensitive variable only from a Secret.
+- **Describe every variable.** A contract requires a description. It is the comment above the variable.
+- **Give durations in milliseconds.** In the platform's values a 30-second timeout is `30000`. Varlock reads a bare `30` as 30 milliseconds, so the contract uses the unit Varlock does.
+- **Check your environment files.** Values in `.env.production` and similar files are not in the contract, and the command warns when there are any.
+
+Some rules have no equal in a contract, such as `allowedDomains` or an `@required` that depends on several variables. The command warns about each one, and Varlock still checks it at boot. The example lists [how every type and decorator maps](https://github.com/Docuconf/docuconf-go/blob/main/examples/varlock/README.md#how-a-schema-maps-to-a-contract).
+
+## If your app uses a docuconf SDK
+
+```sh
+docuconf varlock schema -contract contract.cue -o .env.schema
+```
+
+Developers then get Varlock's local tooling: secrets from a vault, leak scanning, and a schema that coding agents can read without seeing a value. Don't edit the file. Put local values, and the functions that fetch secrets, in `.env.local` or `.env`, and generate the schema again when the contract changes.
+
+Varlock checks only variables, so file inputs such as certificates are left out. So are profiles and lists written as one variable per item. The command warns about each input Varlock cannot declare or fully check, and the SDK still checks all of them at boot. [The full list](https://github.com/Docuconf/docuconf-go/blob/main/examples/varlock/README.md#the-other-way-round-a-schema-from-a-contract) is in the example's README.
+
+## Which one checks what
+
+| | Before deploy | At boot | On a developer's machine |
+|---|---|---|---|
+| Varlock app, exported contract | docuconf | Varlock | Varlock |
+| SDK app, generated `.env.schema` | docuconf | The SDK | Varlock and the SDK |
+
+Both commands are tested against Varlock 1.26.0. `varlock export` reads type options from Varlock's internals, which a later version could change.
+
+## Try it
+
+[examples/varlock](https://github.com/Docuconf/docuconf-go/tree/main/examples/varlock) is a complete service with its schema, contract and platform values. CI exports, vets and renders it on every change.
